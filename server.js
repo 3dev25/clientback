@@ -1,51 +1,50 @@
-const http = require("node:http");
-const fs = require("node:fs");
-const path = require("node:path");
+"use strict";
+const http=require("node:http");
+const fs=require("node:fs");
+const path=require("node:path");
+const crypto=require("node:crypto");
+const {Pool}=require("pg");
+const {WebSocketServer,WebSocket}=require("ws");
 
-const PORT = Number(process.env.PORT) || 3000;
-const ROOT = path.join(__dirname, "public");
-const TYPES = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".ico": "image/x-icon"
-};
+const PORT=Number(process.env.PORT)||3000;
+const ROOT=path.join(__dirname,"public");
+const SECRET=process.env.SESSION_SECRET||"clientback-development-secret-change-me";
+if(!process.env.DATABASE_URL){console.error("DATABASE_URL is required. Configure PostgreSQL before starting ClientBack.");process.exit(1);}
+const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.PGSSL==="disable"?false:{rejectUnauthorized:false},max:10});
+const TYPES={".html":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8",".svg":"image/svg+xml",".png":"image/png",".jpg":"image/jpeg",".ico":"image/x-icon"};
+const clients=new Map();
 
-const server = http.createServer((req, res) => {
-  if (req.url === "/health") {
-    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-    return res.end(JSON.stringify({ ok: true, app: "clientback" }));
-  }
-
-  const pathname = decodeURIComponent((req.url || "/").split("?")[0]);
-  const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const filePath = path.resolve(ROOT, relative);
-
-  if (!filePath.startsWith(ROOT + path.sep) && filePath !== path.join(ROOT, "index.html")) {
-    res.writeHead(403);
-    return res.end("Forbidden");
-  }
-
-  fs.readFile(filePath, (error, data) => {
-    if (error) {
-      if (error.code === "ENOENT") {
-        res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-        return res.end("Not found");
-      }
-      res.writeHead(500);
-      return res.end("Internal server error");
-    }
-    res.writeHead(200, {
-      "content-type": TYPES[path.extname(filePath)] || "application/octet-stream",
-      "x-content-type-options": "nosniff"
-    });
-    res.end(data);
-  });
-});
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`ClientBack listening on http://localhost:${PORT}`);
-});
+function sign(value){return crypto.createHmac("sha256",SECRET).update(value).digest("base64url");}
+function makeToken(user){const payload=Buffer.from(JSON.stringify({sub:user.id,phone:user.phone,exp:Date.now()+1000*60*60*24*30})).toString("base64url");return payload+"."+sign(payload);}
+function readToken(req){const cookie=(req.headers.cookie||"").split(";").map(x=>x.trim()).find(x=>x.startsWith("cb_session="));if(!cookie)return null;const token=decodeURIComponent(cookie.slice(11));const [payload,signature]=token.split(".");if(!payload||!signature)return null;const expected=sign(payload);if(signature.length!==expected.length||!crypto.timingSafeEqual(Buffer.from(signature),Buffer.from(expected)))return null;try{const data=JSON.parse(Buffer.from(payload,"base64url").toString());return data.exp>Date.now()?data:null;}catch{return null;}}
+function send(res,status,data,headers={}){res.writeHead(status,{"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers});res.end(JSON.stringify(data));}
+function cookie(token,maxAge=60*60*24*30){return "cb_session="+encodeURIComponent(token)+"; HttpOnly; Path=/; SameSite=Lax; Max-Age="+maxAge+(process.env.NODE_ENV==="production"?"; Secure":"");}
+async function body(req){let raw="";for await(const chunk of req){raw+=chunk;if(raw.length>1e6)throw new Error("Request body too large");}return raw?JSON.parse(raw):{};}
+async function auth(req,res){const session=readToken(req);if(!session){send(res,401,{error:"Требуется вход"});return null;}const result=await pool.query("SELECT id, phone, display_name, created_at FROM users WHERE id=$1",[session.sub]);if(!result.rowCount){send(res,401,{error:"Пользователь не найден"});return null;}return result.rows[0];}
+async function initDb(){
+await pool.query(`
+CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,phone TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL DEFAULT 'Пользователь',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+CREATE TABLE IF NOT EXISTS conversations(id BIGSERIAL PRIMARY KEY,owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,customer_name TEXT NOT NULL,customer_phone TEXT NOT NULL,tag TEXT NOT NULL DEFAULT 'Новый клиент',source TEXT NOT NULL DEFAULT 'Добавлен вручную',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+CREATE INDEX IF NOT EXISTS conversations_owner_updated_idx ON conversations(owner_id,updated_at DESC);
+CREATE TABLE IF NOT EXISTS messages(id BIGSERIAL PRIMARY KEY,conversation_id BIGINT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,sender_id BIGINT REFERENCES users(id) ON DELETE SET NULL,body TEXT NOT NULL CHECK(length(body)>0 AND length(body)<=10000),created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+CREATE INDEX IF NOT EXISTS messages_conversation_created_idx ON messages(conversation_id,created_at);
+`);
+}
+async function seedDemo(userId){const check=await pool.query("SELECT 1 FROM conversations WHERE owner_id=$1 LIMIT 1",[userId]);if(check.rowCount)return;const examples=[["Мария Смирнова","+7 916 234-56-78","Постоянный клиент","Входящий запрос",[["Здравствуйте! Подскажите, вы ещё рассматриваете наше предложение?",null],["Да, добрый день! Хотела уточнить пару деталей.",true],["Конечно, с удовольствием помогу. Что именно вас интересует?",null],["Спасибо! Тогда буду ждать.",true]]],["Алексей Волков","+7 903 555-12-34","Новый клиент","Рекомендация",[["Добрый день! Напоминаю о нашей договорённости.",null],["Отлично, договорились",true]]],["Екатерина Орлова","+7 925 111-22-33","Активный клиент","Сайт",[["Подтверждаем встречу на четверг?",null],["Можно перенести на пятницу?",true]]],["Дмитрий Козлов","+7 985 777-88-99","Постоянный клиент","Повторное обращение",[["Отправил вам документы на согласование.",null],["Получил, спасибо",true]]]];
+for(const [name,phone,tag,source,msgs] of examples){const c=await pool.query("INSERT INTO conversations(owner_id,customer_name,customer_phone,tag,source) VALUES($1,$2,$3,$4,$5) RETURNING id",[userId,name,phone,tag,source]);for(const [message,mine] of msgs){await pool.query("INSERT INTO messages(conversation_id,sender_id,body) VALUES($1,$2,$3)",[c.rows[0].id,mine?userId:null,message]);}}
+}
+function publish(userId,event){for(const socket of clients.get(String(userId))||[]){if(socket.readyState===WebSocket.OPEN)socket.send(JSON.stringify(event));}}
+async function api(req,res,url){
+if(req.method==="POST"&&url.pathname==="/api/auth/login"){const data=await body(req);const phone=String(data.phone||"").trim();if(!phone||phone.length>40)return send(res,400,{error:"Введите номер телефона"});const result=await pool.query("INSERT INTO users(phone,display_name) VALUES($1,$2) ON CONFLICT(phone) DO UPDATE SET phone=EXCLUDED.phone RETURNING id,phone,display_name,created_at",[phone,"Пользователь "+phone]);const user=result.rows[0];await seedDemo(user.id);return send(res,200,{user},{ "set-cookie":cookie(makeToken(user))});}
+if(req.method==="POST"&&url.pathname==="/api/auth/logout")return send(res,200,{ok:true},{"set-cookie":cookie("",0)});
+if(req.method==="GET"&&url.pathname==="/api/me"){const user=await auth(req,res);if(user) return send(res,200,{user});return;}
+if(url.pathname.startsWith("/api/")){const user=await auth(req,res);if(!user)return;
+if(req.method==="GET"&&url.pathname==="/api/conversations"){const result=await pool.query(`SELECT c.id,c.customer_name AS name,c.customer_phone AS phone,c.tag,c.source,c.created_at,c.updated_at,COALESCE((SELECT body FROM messages WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1),'') AS preview,(SELECT created_at FROM messages WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1) AS last_message_at FROM conversations c WHERE c.owner_id=$1 ORDER BY c.updated_at DESC`,[user.id]);return send(res,200,{conversations:result.rows});}
+if(req.method==="POST"&&url.pathname==="/api/conversations"){const d=await body(req);const name=String(d.name||"").trim(),phone=String(d.phone||"").trim();if(!name||!phone)return send(res,400,{error:"Имя и телефон обязательны"});const r=await pool.query("INSERT INTO conversations(owner_id,customer_name,customer_phone,tag,source) VALUES($1,$2,$3,'Новый клиент','Добавлен вручную') RETURNING id,customer_name AS name,customer_phone AS phone,tag,source,created_at,updated_at",[user.id,name,phone]);const c=r.rows[0];publish(user.id,{type:"conversation.created",conversation:c});return send(res,201,{conversation:c});}
+const match=url.pathname.match(/^\/api\/conversations\/(\d+)\/messages$/);if(match){const id=Number(match[1]);const owns=await pool.query("SELECT id FROM conversations WHERE id=$1 AND owner_id=$2",[id,user.id]);if(!owns.rowCount)return send(res,404,{error:"Диалог не найден"});if(req.method==="GET"){const r=await pool.query("SELECT m.id,m.body,m.created_at,m.sender_id, (m.sender_id=$2) AS mine FROM messages m WHERE m.conversation_id=$1 ORDER BY m.created_at,m.id",[id,user.id]);return send(res,200,{messages:r.rows});}if(req.method==="POST"){const d=await body(req),message=String(d.body||"").trim();if(!message||message.length>10000)return send(res,400,{error:"Сообщение должно содержать от 1 до 10000 символов"});const r=await pool.query("INSERT INTO messages(conversation_id,sender_id,body) VALUES($1,$2,$3) RETURNING id,body,created_at,sender_id,(sender_id=$2) AS mine",[id,user.id,message]);await pool.query("UPDATE conversations SET updated_at=NOW() WHERE id=$1",[id]);const m=r.rows[0];publish(user.id,{type:"message.created",conversationId:id,message:m});return send(res,201,{message:m});}}
+return send(res,404,{error:"API route not found"});}
+const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,"http://localhost");if(url.pathname==="/health"){const r=await pool.query("SELECT 1");return send(res,200,{ok:true,app:"clientback",database:r.rowCount===1});}if(url.pathname.startsWith("/api/"))return await api(req,res,url);const pathname=decodeURIComponent(url.pathname);const relative=pathname==="/"? "index.html":pathname.replace(/^\/+ /,"").replace(/^\/+ /,"");const filePath=path.resolve(ROOT,relative);if(!filePath.startsWith(ROOT+path.sep)&&filePath!==path.join(ROOT,"index.html")){res.writeHead(403);return res.end("Forbidden");}fs.readFile(filePath,(err,data)=>{if(err){res.writeHead(err.code==="ENOENT"?404:500,{"content-type":"text/plain; charset=utf-8"});return res.end(err.code==="ENOENT"?"Not found":"Internal server error");}res.writeHead(200,{"content-type":TYPES[path.extname(filePath)]||"application/octet-stream","x-content-type-options":"nosniff"});res.end(data);});}catch(error){console.error(error);if(!res.headersSent)send(res,500,{error:"Внутренняя ошибка сервера"});}});
+const wss=new WebSocketServer({noServer:true});
+server.on("upgrade",(req,socket,head)=>{const url=new URL(req.url,"http://localhost");if(url.pathname!=="/ws"){socket.destroy();return;}const session=readToken(req);if(!session){socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");socket.destroy();return;}wss.handleUpgrade(req,socket,head,ws=>{ws.userId=String(session.sub);wss.emit("connection",ws);});});
+wss.on("connection",ws=>{if(!clients.has(ws.userId))clients.set(ws.userId,new Set());clients.get(ws.userId).add(ws);ws.on("close",()=>{const set=clients.get(ws.userId);if(set){set.delete(ws);if(!set.size)clients.delete(ws.userId);}});});
+initDb().then(()=>server.listen(PORT,"0.0.0.0",()=>console.log("ClientBack listening on "+PORT))).catch(error=>{console.error("Database initialization failed",error);process.exit(1);});
